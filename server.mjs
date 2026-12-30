@@ -110,15 +110,8 @@ async function serveFile(req, res, fsPath, { asset }) {
   const info = await stat(fsPath);
   if (!info.isFile()) throw new NotAFileError(fsPath);
 
-  if (req.headers.range) {
-    res.writeHead(416, {
-      "Content-Range": `bytes */${info.size}`,
-      "Content-Type": "text/plain; charset=utf-8",
-    });
-    res.end("Range Not Satisfiable");
-    return;
-  }
-
+  // Ignore Range and serve the complete representation for GET and HEAD.
+  res.setHeader("Accept-Ranges", "none");
   setFileHeaders(res, fsPath, { asset, size: info.size });
 
   if (req.method === "HEAD") {
