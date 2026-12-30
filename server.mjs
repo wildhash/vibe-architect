@@ -110,9 +110,25 @@ async function serveFile(req, res, fsPath, { asset }) {
   const info = await stat(fsPath);
   if (!info.isFile()) throw new NotAFileError(fsPath);
 
-  // Ignore Range and serve the complete representation for GET and HEAD.
-  res.setHeader("Accept-Ranges", "none");
-  setFileHeaders(res, fsPath, { asset, size: info.size });
+  res.setHeader("Accept-Ranges", "bytes");
+  let range;
+  // Without validators we cannot honor If-Range. Ignore multipart and unknown units.
+  if (req.method === "GET" && !req.headers["if-range"]) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(req.headers.range ?? "");
+    if (match && (match[1] || match[2])) {
+      const start = match[1] ? Number(match[1]) : Math.max(0, info.size - Number(match[2]));
+      const end = match[1] && match[2] ? Math.min(Number(match[2]), info.size - 1) : info.size - 1;
+      if (start > end) {
+        res.writeHead(416, { "Content-Range": `bytes */${info.size}` });
+        res.end();
+        return;
+      }
+      range = { start, end };
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${info.size}`);
+    }
+  }
+  const size = range ? range.end - range.start + 1 : info.size;
+  setFileHeaders(res, fsPath, { asset, size });
 
   if (req.method === "HEAD") {
     res.writeHead(200);
@@ -120,7 +136,7 @@ async function serveFile(req, res, fsPath, { asset }) {
     return;
   }
 
-  const stream = createReadStream(fsPath);
+  const stream = createReadStream(fsPath, range);
   res.once("close", () => {
     stream.destroy();
   });
@@ -128,7 +144,7 @@ async function serveFile(req, res, fsPath, { asset }) {
     respond500(res);
   });
   stream.on("open", () => {
-    if (!res.headersSent) res.writeHead(200);
+    if (!res.headersSent) res.writeHead(range ? 206 : 200);
     stream.pipe(res);
   });
 }
