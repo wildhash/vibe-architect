@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Pinned to a patch version for reproducible builds; bump periodically for security updates (Dependabot/Renovate).
+# Pinned to a patch version for reproducible builds; review security updates monthly and on Node advisories.
+# Update both stages together and verify the non-root runtime after each bump.
 
-FROM node:22.22.0-alpine AS build
+FROM node:22.22.1-alpine AS build
 
 WORKDIR /app
 
@@ -13,7 +14,7 @@ COPY vibe-architect-ui ./vibe-architect-ui
 RUN cd vibe-architect-ui && npm run build
 
 
-FROM node:22.22.0-alpine AS runtime
+FROM node:22.22.1-alpine AS runtime
 
 WORKDIR /app
 
