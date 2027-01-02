@@ -3,8 +3,8 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 
-const distDir = path.join(process.cwd(), "dist");
-const resolvedDistDir = path.resolve(distDir);
+// dist/ is expected to contain only public build output (no secrets or private artifacts).
+const distDir = path.resolve(process.cwd(), "dist");
 
 const portRaw = process.env.PORT;
 const defaultPort = 8080;
@@ -32,8 +32,7 @@ const contentTypes = {
   ".wasm": "application/wasm",
 };
 
-// Requests classified as assets bypass the SPA `index.html` fallback. Most of them are
-// served with immutable caching; `.map` is explicitly `no-cache`.
+// Asset classification controls SPA fallback. Source maps remain no-cache.
 const assetExtensions = new Set([
   ".css",
   ".ico",
@@ -54,23 +53,27 @@ class NotAFileError extends Error {
   }
 }
 
+/**
+* Convert a URL path into a safe absolute filesystem path under `distDir`.
+* Returns `null` if the resolved path would escape `distDir`.
+*/
 function toSafeFsPath(urlPath) {
   const normalizedUrlPath = path.posix.normalize(urlPath);
   if (!normalizedUrlPath.startsWith("/")) return null;
 
   const stripped = normalizedUrlPath.replace(/^\/+/, "");
-  if (stripped.includes("\0")) return null;
-
   const candidate = stripped === "" ? "index.html" : stripped;
 
-  const resolved = path.resolve(resolvedDistDir, candidate);
-  const rel = path.relative(resolvedDistDir, resolved);
+  const resolved = path.resolve(distDir, candidate);
+  const rel = path.relative(distDir, resolved);
+
+  // Reject any path that would resolve outside the dist directory (directory traversal protection).
   if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
 
   return resolved;
 }
 
-function setFileHeaders(res, fsPath, { asset, size }) {
+function setFileHeaders(res, fsPath, { cache, size }) {
   const ext = path.extname(fsPath).toLowerCase();
   res.setHeader("Content-Type", contentTypes[ext] ?? "application/octet-stream");
   if (typeof size === "number") res.setHeader("Content-Length", String(size));
@@ -81,7 +84,7 @@ function setFileHeaders(res, fsPath, { asset, size }) {
     return;
   }
 
-  if (asset && ext !== ".html") {
+  if (cache && ext !== ".html") {
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
   } else {
     res.setHeader("Cache-Control", "no-cache");
@@ -106,7 +109,7 @@ function respond500(res) {
   res.destroy();
 }
 
-async function serveFile(req, res, fsPath, { asset }) {
+async function serveFile(req, res, fsPath, { cache }) {
   const info = await stat(fsPath);
   if (!info.isFile()) throw new NotAFileError(fsPath);
 
@@ -128,7 +131,7 @@ async function serveFile(req, res, fsPath, { asset }) {
     }
   }
   const size = range ? range.end - range.start + 1 : info.size;
-  setFileHeaders(res, fsPath, { asset, size });
+  setFileHeaders(res, fsPath, { cache, size });
 
   if (req.method === "HEAD") {
     res.writeHead(200);
@@ -138,7 +141,7 @@ async function serveFile(req, res, fsPath, { asset }) {
 
   const stream = createReadStream(fsPath, range);
   res.once("close", () => {
-    stream.destroy();
+    if (!res.writableFinished && !stream.destroyed) stream.destroy();
   });
   stream.on("error", () => {
     respond500(res);
@@ -156,11 +159,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const requestUrl = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
-
   let urlPath;
   try {
-    urlPath = decodeURIComponent(requestUrl.pathname);
+    urlPath = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
   } catch {
     res.writeHead(400);
     res.end("Bad Request");
@@ -190,7 +191,7 @@ const server = http.createServer(async (req, res) => {
   const asset = urlPath.startsWith("/assets/") || assetExtensions.has(urlExt);
 
   try {
-    await serveFile(req, res, fsPath, { asset });
+    await serveFile(req, res, fsPath, { cache: asset });
     return;
   } catch (err) {
     if (asset) {
@@ -209,9 +210,9 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const indexPath = path.resolve(resolvedDistDir, "index.html");
+    const indexPath = path.join(distDir, "index.html");
     try {
-      await serveFile(req, res, indexPath, { asset: false });
+      await serveFile(req, res, indexPath, { cache: false });
     } catch {
       respond500(res);
     }

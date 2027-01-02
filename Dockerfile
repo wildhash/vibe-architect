@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 
+# Pinned to a patch version for reproducible builds; review security updates monthly and on Node advisories.
+# Update both stages together and verify the non-root runtime after each bump.
+
 FROM node:22.22.1-alpine AS build
 
 WORKDIR /app
