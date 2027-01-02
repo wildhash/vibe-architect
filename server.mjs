@@ -32,7 +32,8 @@ const contentTypes = {
   ".wasm": "application/wasm",
 };
 
-const cacheableExtensions = new Set([
+// Asset classification controls SPA fallback. Source maps remain no-cache.
+const assetExtensions = new Set([
   ".css",
   ".ico",
   ".jpeg",
@@ -98,6 +99,7 @@ function isNotFoundError(err) {
 }
 
 function respond500(res) {
+  if (res.destroyed) return;
   if (!res.headersSent) {
     res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Internal Server Error");
@@ -111,7 +113,25 @@ async function serveFile(req, res, fsPath, { cache }) {
   const info = await stat(fsPath);
   if (!info.isFile()) throw new NotAFileError(fsPath);
 
-  setFileHeaders(res, fsPath, { cache, size: info.size });
+  res.setHeader("Accept-Ranges", "bytes");
+  let range;
+  // Without validators we cannot honor If-Range. Ignore multipart and unknown units.
+  if (req.method === "GET" && !req.headers["if-range"]) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(req.headers.range ?? "");
+    if (match && (match[1] || match[2])) {
+      const start = match[1] ? Number(match[1]) : Math.max(0, info.size - Number(match[2]));
+      const end = match[1] && match[2] ? Math.min(Number(match[2]), info.size - 1) : info.size - 1;
+      if (start > end) {
+        res.writeHead(416, { "Content-Range": `bytes */${info.size}` });
+        res.end();
+        return;
+      }
+      range = { start, end };
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${info.size}`);
+    }
+  }
+  const size = range ? range.end - range.start + 1 : info.size;
+  setFileHeaders(res, fsPath, { cache, size });
 
   if (req.method === "HEAD") {
     res.writeHead(200);
@@ -119,12 +139,15 @@ async function serveFile(req, res, fsPath, { cache }) {
     return;
   }
 
-  const stream = createReadStream(fsPath);
+  const stream = createReadStream(fsPath, range);
+  res.once("close", () => {
+    if (!res.writableFinished && !stream.destroyed) stream.destroy();
+  });
   stream.on("error", () => {
     respond500(res);
   });
   stream.on("open", () => {
-    if (!res.headersSent) res.writeHead(200);
+    if (!res.headersSent) res.writeHead(range ? 206 : 200);
     stream.pipe(res);
   });
 }
@@ -136,11 +159,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const requestUrl = new URL(req.url, `http://${req.headers.host ?? "localhost"}`);
-
   let urlPath;
   try {
-    urlPath = decodeURIComponent(requestUrl.pathname);
+    urlPath = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
   } catch {
     res.writeHead(400);
     res.end("Bad Request");
@@ -167,13 +188,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   const urlExt = path.posix.extname(urlPath).toLowerCase();
-  const cache = urlPath.startsWith("/assets/") || cacheableExtensions.has(urlExt);
+  const asset = urlPath.startsWith("/assets/") || assetExtensions.has(urlExt);
 
   try {
-    await serveFile(req, res, fsPath, { cache });
+    await serveFile(req, res, fsPath, { cache: asset });
     return;
   } catch (err) {
-    if (cache) {
+    if (asset) {
       if (isNotFoundError(err)) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Not Found");
